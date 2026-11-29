@@ -47,8 +47,8 @@ type appUpdater struct {
 
 func newAppUpdater() *appUpdater {
 	return &appUpdater{
-		Repo:       desktopRepo,
-		APIURL:     "https://api.github.com",
+		Repo:   desktopRepo,
+		APIURL: "https://api.github.com",
 		Client: &http.Client{
 			Timeout: 15 * time.Minute,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
