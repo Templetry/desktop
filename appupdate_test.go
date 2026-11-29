@@ -214,3 +214,63 @@ func TestFetchInstallerUniqueDirs(t *testing.T) {
 		t.Fatalf("two runs shared a directory: %s", filepath.Dir(a))
 	}
 }
+
+func TestPickInstaller(t *testing.T) {
+	ok := "Templetry-v1.2.3-windows-installer.exe"
+	cases := []struct {
+		name    string
+		assets  map[string]string
+		want    string
+		wantErr string
+	}{
+		{"one plain installer", map[string]string{ok: "u", "SHA256SUMS": "s", "x-windows-amd64.exe": "z"}, ok, ""},
+		{"none", map[string]string{"SHA256SUMS": "s"}, "", "no Windows installer"},
+		{"shell metacharacters", map[string]string{"a&calc-windows-installer.exe": "u"}, "", "not a plain file name"},
+		{"pipe", map[string]string{"a|b-windows-installer.exe": "u"}, "", "not a plain file name"},
+		{"space", map[string]string{"a b-windows-installer.exe": "u"}, "", "not a plain file name"},
+		{"path separator", map[string]string{`..\a-windows-installer.exe`: "u"}, "", "not a plain file name"},
+		{"two candidates", map[string]string{ok: "u", "Other-v1-windows-installer.exe": "v"}, "", "refusing to guess"},
+		{"plain plus bad is still the plain one", map[string]string{ok: "u", "a&b-windows-installer.exe": "v"}, ok, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, _, err := pickInstaller(c.assets)
+			if c.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+					t.Fatalf("err = %v, want containing %q", err, c.wantErr)
+				}
+				return
+			}
+			if err != nil || got != c.want {
+				t.Fatalf("got %q, %v; want %q", got, err, c.want)
+			}
+		})
+	}
+}
+
+func TestCheckHTTPS(t *testing.T) {
+	prod := &appUpdater{RequireHTTPS: true}
+	if err := prod.checkHTTPS("https://github.com/x"); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"http://github.com/x", "ftp://x/y", "//x/y", "file:///c:/a.exe", "::bad"} {
+		if err := prod.checkHTTPS(bad); err == nil {
+			t.Errorf("%q should be refused", bad)
+		}
+	}
+	if err := (&appUpdater{}).checkHTTPS("http://127.0.0.1:1/x"); err != nil {
+		t.Errorf("tests mode must allow http: %v", err)
+	}
+}
+
+func TestProductionClientRefusesHTTPRedirect(t *testing.T) {
+	c := newAppUpdater().Client
+	req, _ := http.NewRequest("GET", "http://evil.example/x", nil)
+	if err := c.CheckRedirect(req, []*http.Request{{}}); err == nil {
+		t.Fatal("redirect to http must be refused")
+	}
+	req2, _ := http.NewRequest("GET", "https://objects.githubusercontent.com/x", nil)
+	if err := c.CheckRedirect(req2, []*http.Request{{}}); err != nil {
+		t.Fatalf("https redirect must pass: %v", err)
+	}
+}

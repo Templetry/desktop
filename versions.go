@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os/exec"
 	goruntime "runtime"
 	"runtime/debug"
 	"strings"
@@ -88,9 +87,8 @@ func (a *App) InstallAppUpdate() (string, error) {
 		return "", err
 	}
 	// The NSIS installer installs machine-wide and carries an elevation
-	// manifest — plain CreateProcess fails with "requires elevation".
-	// cmd's start goes through ShellExecute, which shows the UAC prompt.
-	if err := exec.Command("cmd", "/C", "start", "", path).Start(); err != nil {
+	// manifest, so it is started through ShellExecute (see launchInstaller).
+	if err := launchInstaller(path); err != nil {
 		return "", fmt.Errorf("could not launch the installer: %w", err)
 	}
 	go func() {

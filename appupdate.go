@@ -10,8 +10,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -37,14 +40,29 @@ type appUpdater struct {
 	APIURL     string // https://api.github.com by default
 	Client     *http.Client
 	MaxInstall int64
+	// RequireHTTPS makes every download URL, and every redirect, https-only. It is on in
+	// production (newAppUpdater); tests against plain-http httptest servers leave it off.
+	RequireHTTPS bool
 }
 
 func newAppUpdater() *appUpdater {
 	return &appUpdater{
 		Repo:       desktopRepo,
 		APIURL:     "https://api.github.com",
-		Client:     &http.Client{Timeout: 15 * time.Minute},
-		MaxInstall: maxInstallerSize,
+		Client: &http.Client{
+			Timeout: 15 * time.Minute,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return errors.New("stopped after 10 redirects")
+				}
+				if req.URL.Scheme != "https" {
+					return fmt.Errorf("refusing redirect to non-https URL %q", req.URL)
+				}
+				return nil
+			},
+		},
+		MaxInstall:   maxInstallerSize,
+		RequireHTTPS: true,
 	}
 }
 
@@ -96,19 +114,19 @@ func (u *appUpdater) fetchInstaller(ctx context.Context, current string) (path, 
 	if !isNewerVersion(current, rel.Tag) {
 		return "", "", fmt.Errorf("release %q is not newer than the running version %q; not updating", rel.Tag, current)
 	}
-	name, url := "", ""
-	for n, a := range rel.Assets {
-		if strings.HasSuffix(n, installerSuffix) {
-			name, url = n, a
-			break
-		}
-	}
-	if name == "" {
-		return "", "", errors.New("the latest release has no Windows installer asset")
+	name, url, err := pickInstaller(rel.Assets)
+	if err != nil {
+		return "", "", err
 	}
 	sumsURL, ok := rel.Assets[sumsAssetName]
 	if !ok {
 		return "", "", errors.New("the latest release has no SHA256SUMS; refusing to install an unverifiable file")
+	}
+	if err := u.checkHTTPS(url); err != nil {
+		return "", "", err
+	}
+	if err := u.checkHTTPS(sumsURL); err != nil {
+		return "", "", err
 	}
 	sums, err := u.fetchSmall(ctx, sumsURL, maxSumsSize)
 	if err != nil {
@@ -134,6 +152,51 @@ func (u *appUpdater) fetchInstaller(ctx context.Context, current string) (path, 
 		return "", "", fmt.Errorf("checksum mismatch for %s: expected %s, got %s", name, want, got)
 	}
 	return path, rel.Tag, nil
+}
+
+// installerNameRE is the only shape of installer file name that gets downloaded and
+// launched. The name ends up in a path handed to the OS, so it must not carry shell
+// metacharacters, spaces or path separators.
+var installerNameRE = regexp.MustCompile(`^[A-Za-z0-9._-]+` + regexp.QuoteMeta(installerSuffix) + `$`)
+
+// pickInstaller returns the single asset that looks like the Windows installer. Zero
+// or several candidates are errors: with a map there is no stable "first", and guessing
+// which of two installers the publisher meant is not something to do silently.
+func pickInstaller(assets map[string]string) (name, url string, err error) {
+	var names []string
+	for n := range assets {
+		if strings.HasSuffix(n, installerSuffix) {
+			names = append(names, n)
+		}
+	}
+	sort.Strings(names)
+	var ok []string
+	for _, n := range names {
+		if installerNameRE.MatchString(n) {
+			ok = append(ok, n)
+		}
+	}
+	switch {
+	case len(ok) == 0 && len(names) > 0:
+		return "", "", fmt.Errorf("installer asset name %q is not a plain file name; refusing to use it", names[0])
+	case len(ok) == 0:
+		return "", "", errors.New("the latest release has no Windows installer asset")
+	case len(ok) > 1:
+		return "", "", fmt.Errorf("the latest release has %d Windows installer assets (%s); refusing to guess", len(ok), strings.Join(ok, ", "))
+	}
+	return ok[0], assets[ok[0]], nil
+}
+
+// checkHTTPS rejects non-https URLs when the updater is in its production mode.
+func (u *appUpdater) checkHTTPS(raw string) error {
+	if !u.RequireHTTPS {
+		return nil
+	}
+	p, err := neturl.Parse(raw)
+	if err != nil || p.Scheme != "https" {
+		return fmt.Errorf("refusing non-https URL %q", raw)
+	}
+	return nil
 }
 
 func (u *appUpdater) fetchSmall(ctx context.Context, url string, limit int64) ([]byte, error) {
